@@ -64,10 +64,19 @@ if ! ( cd "$ROOT/tools" && python3 gen_tables.py >/dev/null 2>&1 ); then
     echo "   gen_tables.py did not reproduce the pinned digests on this machine;"
     echo "   the run uses the committed tools/tables.svh"
 fi
+# The file is written only when its content changes, so a run on an
+# up-to-date tree leaves the file and its timestamp alone.
 python3 - <<'PY'
 body = open('rtl/la32_body.sv').read()
 tables = open('tools/tables.svh').read()
-open('rtl/la32_chip.sv', 'w').write(body.replace('//TABLES//', tables))
+chip = body.replace('//TABLES//', tables)
+try:
+    old = open('rtl/la32_chip.sv').read()
+except FileNotFoundError:
+    old = None
+if chip != old:
+    open('rtl/la32_chip.sv', 'w').write(chip)
+    print('   rtl/la32_chip.sv was out of date and has been rewritten: commit it')
 PY
 echo "   rtl/la32_chip.sv sha256 $(shasum -a 256 "$DUT" | cut -d' ' -f1)"
 
