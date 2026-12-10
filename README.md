@@ -134,6 +134,15 @@ Munt's control layer, which the session cases derive from.
 ## Running the tests
 
 The tests need Verilator 5, a C++17 compiler, `make` and Python 3.
+`tools/test.sh` runs both scripts below in parallel and prints a summary line
+for each. It reads the ROM images from `ROM_DIR`, as `tools/acceptance.sh`
+does.
+
+```sh
+tools/test.sh
+```
+
+The two scripts also run on their own:
 
 ```sh
 sh tools/acceptance-breverb.sh
@@ -173,6 +182,11 @@ all 402 cases.
 ```sh
 python3 tools/model.py la32/vectors/wave.jsonl
 ```
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) describes which tests to run for a change
+and what to put in a pull request.
 
 ## Copyright and license
 
