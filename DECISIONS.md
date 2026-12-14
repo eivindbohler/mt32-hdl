@@ -597,6 +597,63 @@ delivered event can be checked against the pending set at that moment.
   session.poly.* (synth-ring-follow clear); invisible to every directed case
   because those never re-key a used slot with the other mode.
 
+## la32 — slot state in LUT-RAM (area)
+
+A contribution from an integration of this RTL into z486MEGA65 (a 486 PC core for
+the MEGA65, Artix-7 XC7A200T), where the LA32 sat beside a CPU core at 66 MHz and the
+chip's area decided whether the whole design still met timing. Written in a Claude
+Code session, like the rest of this ledger.
+
+**What took the area.** Every per-slot array was a 32-entry flip-flop array: about
+14.5K bits of committed registers, holding bytes, phases, segment geometry, ramp
+current/target/increment, raise stamps, samples, rao/rds and fol_first. Each is
+written by the tick at [cur], by the register port at [wslot] and by the reset at all
+32 slots in one clock, so synthesis could only build flip-flops with a write-select
+LUT per bit and 32-way read multiplexers (2,008 F7 muxes).
+
+**The change.** Each of those arrays is a 32-entry RAM with one write port and
+asynchronous reads, which maps to distributed RAM:
+
+- a write `A[i] <= v` is registered as the write in flight (`A_pw`, `A_pa`, `A_pd`)
+  and lands in the RAM on the next edge; every read is the RAM merged with that
+  write in flight (a one-entry bypass), so each read returns exactly what the
+  flip-flop array held, in the same cycle. Nothing else in the module changed: the
+  states, the cycle counts and the fetch order are the same.
+- the tick and the register port share the write port. §4 keeps host writes between
+  ticks; a mid-tick status read (§4.3) writes only the packed pending bits and the
+  rif flags, which stay in flip-flops. So the two never write one array in the same
+  clock. Simulation checks it per array (an `$error` if the tick and the register
+  port wrote one array in one clock); tb_irqrace's mid-tick ramp writes touch arrays
+  the tick only reads and never trip it.
+- the reset's all-slot clear became a 32-clock sweep that starts with the reset
+  (and at power-up). `busy` is high and the register port waits until it ends; a
+  reset of 32 clocks or more leaves no difference at all, a shorter one delays the
+  first acknowledge and tick by the rest of the sweep (§4 and §5 allow both).
+- unchanged: the narrow state (live, pcm, seg, rq, rdn/rcd/rif), `live` (live_o
+  reads all of it), and m1/m2/sg1/sg2/bf (only the state read-back reads them, and
+  synthesis already removes them). The read-back reads a combinational view of each
+  RAM (`A__sh`), simulation only.
+- each RAM keeps its array's name, so hierarchical references from outside still
+  compile (Rollin' Llama's cm32ltop debug print reads `rc0`/`rt0`/`ri0`, funcsim reads
+  `resp`/`segp`); they read the RAM, without the write in flight.
+
+**Measured** (Vivado 2022.2, out of context, la32_chip alone, XC7A50T -2, the
+Artix-7 with the XC7S50's 32,600 LUTs; Spartan-7 device files were not installed,
+the CLB is the same): 14,551 -> 7,244 LUTs (750 of them LUT-RAM), 13,815 -> 2,372
+flip-flops, 2,008 -> 547 F7 muxes, 1 RAMB18 and 8 DSPs both; setup slack at 24.576
+MHz +27.0 -> +26.9 ns. In z486MEGA65 the whole design went from failing (main_clk
+-2.17 ns in routing, 98.2 % of the slices) to closing at 66 MHz (+0.30 ns, 95.5 %),
+and the MT-32 runs Roland's v1.07 firmware on it on the board.
+
+**Verified** (Verilator 5.052). `tools/test.sh` with the MT-32 and CM-32L PCM ROM
+images: breverb 883/883, la32 402/402 (the 26 session cases included), with the
+live_o bound checker, the mid-tick read gate, tb_irqrace and the timing gate (worst
+548 of 608 cycles, as before). Rollin' Llama at 8ee9737, `tools/test.sh quick roms`
+with `MT32_RTL` set to this tree: 20 passed, 10 skipped (no arm-none-eabi-gcc or
+node, no SC-55 ROMs); mt32top and cm32ltop render piece 4 with Roland's v1.07 and
+v1.02 firmware to their recorded hashes (ffbb3e2582bec65d, 62d8ac007a8562a3) and
+pass the live MIDI gate. Not run: the fpga tier.
+
 # breverb — decisions and open-item choices
 
 The bundle (revision 1 of the reverb bundle, 23 of 23 digests verified)

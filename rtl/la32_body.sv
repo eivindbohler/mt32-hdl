@@ -58,6 +58,30 @@
 // A sample-tick therefore takes a few hundred clocks and a register access a
 // few dozen.  Nothing observable depends on either: port-contract.md §5 leaves
 // the cycles-per-sample-tick free and §4 allows any acknowledge latency.
+//
+// SLOT STATE IN LUT-RAM.  The wide per-slot arrays (the committed registers and
+// their holding bytes, the phases, the segment geometry, the ramp units'
+// current/target/increment, the raise stamps, the samples, rao/rds and
+// fol_first) are 32-entry RAMs with one write port and asynchronous reads, so
+// they map to distributed RAM instead of flip-flops with 32-way read muxes:
+//
+//   * a write `A[i] <= v` is registered as the write in flight (A_pw, A_pa,
+//     A_pd) and lands in the RAM on the next edge; every read is the RAM merged
+//     with that write in flight, so each read sees exactly the value a
+//     flip-flop array would have held, cycle for cycle;
+//   * the tick writes at [cur], the register port at [wslot]; §4 keeps host
+//     writes between ticks (a mid-tick status read, §4.3, touches none of these
+//     arrays), so the two never write one array in the same clock -- checked in
+//     simulation;
+//   * the reset's all-slot clear is a 32-clock sweep from the start of a reset
+//     (power-up too), during which busy is high and the register port waits:
+//     with a reset of 32 clocks or more nothing differs at all.
+//
+// Each RAM keeps its array's name, so a hierarchical reference from outside (a
+// testbench's debug print) still compiles; it reads the RAM, without the write
+// in flight.  The narrow state (live, pcm, seg, rq, the ramp flags), `live`
+// (read whole by live_o) and the arrays only the state read-back reads stay in
+// flip-flops.
 // =============================================================================
 
 `default_nettype none
@@ -251,7 +275,7 @@ module la32_chip (
     // stamp per slot per class.  The pending bits are packed so that `irq` is
     // a balanced OR-reduce rather than a ninety-six-deep chain.
     logic [31:0] p_amp, p_cut, p_end;
-    logic [31:0] st_amp [0:31], st_cut [0:31], st_end [0:31];
+    logic [31:0] st_amp [0:31];  logic [31:0] st_cut [0:31];  logic [31:0] st_end [0:31];
 
     // engine bookkeeping
     logic [31:0] tick_no;
@@ -265,6 +289,74 @@ module la32_chip (
     assign ret_l  = o_ret_l;  assign ret_r  = o_ret_r;
 
     assign irq = (|p_amp) | (|p_cut) | (|p_end);
+
+    // ---- slot state in LUT-RAM: the write in flight and the merged reads ----
+    logic       busy_r;                  // the slot engine is mid-tick
+    logic [5:0] ini_n = 6'd0;            // slots cleared since the last reset began
+    logic       ini_rst_d = 1'b1;
+    wire        ini_on = !ini_n[5];      // the reset's clear is still sweeping
+    logic [7:0] r_mode_pd;  logic r_mode_pw;  logic [4:0] r_mode_pa;  logic r_mode_wt, r_mode_wr;
+    logic [7:0] r_mode__cur;
+    logic [7:0] r_mode__icur;
+    logic [7:0] r_mode__mx_s;
+    logic [7:0] r_mode__pr_fol;
+    logic [7:0] r_mode__pr_lead;
+    logic [7:0] r_mode__wslot;
+    logic [7:0] r_conf_pd;  logic r_conf_pw;  logic [4:0] r_conf_pa;  logic r_conf_wt, r_conf_wr;
+    logic [7:0] r_conf__cur;
+    logic [7:0] r_conf__icur;
+    logic [7:0] r_conf__wslot;
+    logic [7:0] r_shape_pd;  logic r_shape_pw;  logic [4:0] r_shape_pa;  logic r_shape_wt, r_shape_wr;
+    logic [7:0] r_shape__cur;
+    logic [7:0] r_aux_pd;  logic r_aux_pw;  logic [4:0] r_aux_pa;  logic r_aux_wt, r_aux_wr;
+    logic [7:0] r_aux__cur;
+    logic [7:0] r_aux__icur;
+    logic [7:0] r_pitl_pd;  logic r_pitl_pw;  logic [4:0] r_pitl_pa;  logic r_pitl_wt, r_pitl_wr;
+    logic [7:0] r_pitl__cur;
+    logic [7:0] r_pith_pd;  logic r_pith_pw;  logic [4:0] r_pith_pa;  logic r_pith_wt, r_pith_wr;
+    logic [7:0] r_pith__cur;
+    logic [7:0] hold0_pd;  logic hold0_pw;  logic [4:0] hold0_pa;  logic hold0_wt, hold0_wr;
+    logic [7:0] hold0__wslot;
+    logic [7:0] hold2_pd;  logic hold2_pw;  logic [4:0] hold2_pa;  logic hold2_wt, hold2_wr;
+    logic [7:0] hold2__wslot;
+    logic [7:0] hold3_pd;  logic hold3_pw;  logic [4:0] hold3_pa;  logic hold3_wt, hold3_wr;
+    logic [7:0] hold3__wslot;
+    logic [7:0] hold4_pd;  logic hold4_pw;  logic [4:0] hold4_pa;  logic hold4_wt, hold4_wr;
+    logic [7:0] hold4__wslot;
+    logic [26:0] pha_pd;  logic pha_pw;  logic [4:0] pha_pa;  logic pha_wt, pha_wr;
+    logic [26:0] pha__cur;
+    logic [26:0] pha__icur;
+    logic [26:0] segp_pd;  logic segp_pw;  logic [4:0] segp_pa;  logic segp_wt, segp_wr;
+    logic [26:0] segp__cur;
+    logic [26:0] resp_pd;  logic resp_pw;  logic [4:0] resp_pa;  logic resp_wt, resp_wr;
+    logic [26:0] resp__cur;
+    logic [25:0] rc0_pd;  logic rc0_pw;  logic [4:0] rc0_pa;  logic rc0_wt, rc0_wr;
+    logic [25:0] rc0__cur;
+    logic [25:0] rt0_pd;  logic rt0_pw;  logic [4:0] rt0_pa;  logic rt0_wt, rt0_wr;
+    logic [25:0] rt0__cur;
+    logic [18:0] ri0_pd;  logic ri0_pw;  logic [4:0] ri0_pa;  logic ri0_wt, ri0_wr;
+    logic [18:0] ri0__cur;
+    logic [25:0] rc1_pd;  logic rc1_pw;  logic [4:0] rc1_pa;  logic rc1_wt, rc1_wr;
+    logic [25:0] rc1__cur;
+    logic [25:0] rt1_pd;  logic rt1_pw;  logic [4:0] rt1_pa;  logic rt1_wt, rt1_wr;
+    logic [25:0] rt1__cur;
+    logic [18:0] ri1_pd;  logic ri1_pw;  logic [4:0] ri1_pa;  logic ri1_wt, ri1_wr;
+    logic [18:0] ri1__cur;
+    logic [31:0] st_amp_pd;  logic st_amp_pw;  logic [4:0] st_amp_pa;  logic st_amp_wt, st_amp_wr;
+    logic [31:0] st_amp__sw_s;
+    logic [31:0] st_cut_pd;  logic st_cut_pw;  logic [4:0] st_cut_pa;  logic st_cut_wt, st_cut_wr;
+    logic [31:0] st_cut__sw_s;
+    logic [31:0] st_end_pd;  logic st_end_pw;  logic [4:0] st_end_pa;  logic st_end_wt, st_end_wr;
+    logic [31:0] st_end__sw_s;
+    logic signed [15:0] ps_pd;  logic ps_pw;  logic [4:0] ps_pa;  logic ps_wt, ps_wr;
+    logic signed [15:0] ps__pr_fol;
+    logic signed [15:0] ps__pr_lead;
+    logic [15:0] rao_pd;  logic rao_pw;  logic [4:0] rao_pa;  logic rao_wt, rao_wr;
+    logic [15:0] rao__cur;
+    logic [7:0] rds_pd;  logic rds_pw;  logic [4:0] rds_pa;  logic rds_wt, rds_wr;
+    logic [7:0] rds__cur;
+    logic signed [15:0] fol_first_pd;  logic fol_first_pw;  logic [4:0] fol_first_pa;  logic fol_first_wt, fol_first_wr;
+    logic signed [15:0] fol_first__pr_fol;
 
     // ---- §10.3 deployment liveness ------------------------------------------
     // live_o[s] mirrors slot s's liveness: the same registered bit the §10.1
@@ -317,18 +409,18 @@ module la32_chip (
         logic ac_v;  logic [1:0] ac_c;  logic [31:0] ac_t;
         sw_s = sw_i[4:0];
         // amplitude versus cutoff: lower stamp wins, ties to amplitude
-        if (p_amp[sw_s] && (!p_cut[sw_s] || st_amp[sw_s] <= st_cut[sw_s])) begin
-            ac_v = 1'b1; ac_c = 2'd0; ac_t = st_amp[sw_s];
+        if (p_amp[sw_s] && (!p_cut[sw_s] || st_amp__sw_s <= st_cut__sw_s)) begin
+            ac_v = 1'b1; ac_c = 2'd0; ac_t = st_amp__sw_s;
         end else if (p_cut[sw_s]) begin
-            ac_v = 1'b1; ac_c = 2'd1; ac_t = st_cut[sw_s];
+            ac_v = 1'b1; ac_c = 2'd1; ac_t = st_cut__sw_s;
         end else begin
             ac_v = 1'b0; ac_c = 2'd0; ac_t = 32'd0;
         end
         // ... then versus slot-end, by the same rule
-        if (ac_v && (!p_end[sw_s] || ac_t <= st_end[sw_s])) begin
+        if (ac_v && (!p_end[sw_s] || ac_t <= st_end__sw_s)) begin
             cand_v = 1'b1; cand_c = ac_c; cand_t = ac_t;
         end else if (p_end[sw_s]) begin
-            cand_v = 1'b1; cand_c = 2'd2; cand_t = st_end[sw_s];
+            cand_v = 1'b1; cand_c = 2'd2; cand_t = st_end__sw_s;
         end else begin
             cand_v = 1'b0; cand_c = 2'd0; cand_t = 32'd0;
         end
@@ -445,45 +537,45 @@ module la32_chip (
     logic [2:0]  n_rcd0, n_rcd1;
     logic        fire0, fire1;
     always_comb begin
-        n_rc0 = rc0[cur]; n_rcd0 = rcd0[cur]; fire0 = 1'b0;
+        n_rc0 = rc0__cur; n_rcd0 = rcd0[cur]; fire0 = 1'b0;
         if (rcd0[cur] != 3'd0) begin
             n_rcd0 = rcd0[cur] - 3'd1;
             if (rcd0[cur] == 3'd1) fire0 = 1'b1;
-        end else if (ri0[cur] != 19'd0) begin
+        end else if (ri0__cur != 19'd0) begin
             if (rdn0[cur]) begin
-                if ({7'b0, ri0[cur]} > rc0[cur]) begin
-                    n_rc0 = rt0[cur]; n_rcd0 = 3'd7;
+                if ({7'b0, ri0__cur} > rc0__cur) begin
+                    n_rc0 = rt0__cur; n_rcd0 = 3'd7;
                 end else begin
-                    n_rc0 = rc0[cur] - {7'b0, ri0[cur]};
-                    if (n_rc0 <= rt0[cur]) begin n_rc0 = rt0[cur]; n_rcd0 = 3'd7; end
+                    n_rc0 = rc0__cur - {7'b0, ri0__cur};
+                    if (n_rc0 <= rt0__cur) begin n_rc0 = rt0__cur; n_rcd0 = 3'd7; end
                 end
             end else begin
-                if ((RCMAX - rc0[cur]) < {7'b0, ri0[cur]}) begin
-                    n_rc0 = rt0[cur]; n_rcd0 = 3'd7;
+                if ((RCMAX - rc0__cur) < {7'b0, ri0__cur}) begin
+                    n_rc0 = rt0__cur; n_rcd0 = 3'd7;
                 end else begin
-                    n_rc0 = rc0[cur] + {7'b0, ri0[cur]};
-                    if (n_rc0 >= rt0[cur]) begin n_rc0 = rt0[cur]; n_rcd0 = 3'd7; end
+                    n_rc0 = rc0__cur + {7'b0, ri0__cur};
+                    if (n_rc0 >= rt0__cur) begin n_rc0 = rt0__cur; n_rcd0 = 3'd7; end
                 end
             end
         end
-        n_rc1 = rc1[cur]; n_rcd1 = rcd1[cur]; fire1 = 1'b0;
+        n_rc1 = rc1__cur; n_rcd1 = rcd1[cur]; fire1 = 1'b0;
         if (rcd1[cur] != 3'd0) begin
             n_rcd1 = rcd1[cur] - 3'd1;
             if (rcd1[cur] == 3'd1) fire1 = 1'b1;
-        end else if (ri1[cur] != 19'd0) begin
+        end else if (ri1__cur != 19'd0) begin
             if (rdn1[cur]) begin
-                if ({7'b0, ri1[cur]} > rc1[cur]) begin
-                    n_rc1 = rt1[cur]; n_rcd1 = 3'd7;
+                if ({7'b0, ri1__cur} > rc1__cur) begin
+                    n_rc1 = rt1__cur; n_rcd1 = 3'd7;
                 end else begin
-                    n_rc1 = rc1[cur] - {7'b0, ri1[cur]};
-                    if (n_rc1 <= rt1[cur]) begin n_rc1 = rt1[cur]; n_rcd1 = 3'd7; end
+                    n_rc1 = rc1__cur - {7'b0, ri1__cur};
+                    if (n_rc1 <= rt1__cur) begin n_rc1 = rt1__cur; n_rcd1 = 3'd7; end
                 end
             end else begin
-                if ((RCMAX - rc1[cur]) < {7'b0, ri1[cur]}) begin
-                    n_rc1 = rt1[cur]; n_rcd1 = 3'd7;
+                if ((RCMAX - rc1__cur) < {7'b0, ri1__cur}) begin
+                    n_rc1 = rt1__cur; n_rcd1 = 3'd7;
                 end else begin
-                    n_rc1 = rc1[cur] + {7'b0, ri1[cur]};
-                    if (n_rc1 >= rt1[cur]) begin n_rc1 = rt1[cur]; n_rcd1 = 3'd7; end
+                    n_rc1 = rc1__cur + {7'b0, ri1__cur};
+                    if (n_rc1 >= rt1__cur) begin n_rc1 = rt1__cur; n_rcd1 = 3'd7; end
                 end
             end
         end
@@ -494,10 +586,10 @@ module la32_chip (
     logic [19:0] pcm_ix2;
     logic        pcm_ringfol, pcm_need2;
     always_comb begin
-        pcm_wlen    = 19'h800 << r_conf[cur][6:4];
-        pcm_ix2     = {1'b0, pha[cur][26:8]} + 20'd1;
-        pcm_ringfol = cur[0] && r_mode[cur][5];
-        pcm_need2   = !pcm_ringfol && ((pcm_ix2 < {1'b0, pcm_wlen}) || r_conf[cur][7]);
+        pcm_wlen    = 19'h800 << r_conf__cur[6:4];
+        pcm_ix2     = {1'b0, pha__cur[26:8]} + 20'd1;
+        pcm_ringfol = cur[0] && r_mode__cur[5];
+        pcm_need2   = !pcm_ringfol && ((pcm_ix2 < {1'b0, pcm_wlen}) || r_conf__cur[7]);
     end
 
     // =========================================================================
@@ -531,12 +623,12 @@ module la32_chip (
     always_comb begin
         logic [4:0] s;
         s        = icur[4:0];
-        iwlen    = 19'h800 << r_conf[s][6:4];
-        iix2     = {1'b0, pha[s][26:8]} + 20'd1;
-        iringfol = s[0] && r_mode[s][5];
-        ineed2   = !iringfol && ((iix2 < {1'b0, iwlen}) || r_conf[s][7]);
-        ia1      = {1'b0, r_aux[s], 11'b0} + {1'b0, pha[s][26:8]};
-        ia2      = {1'b0, r_aux[s], 11'b0} +
+        iwlen    = 19'h800 << r_conf__icur[6:4];
+        iix2     = {1'b0, pha__icur[26:8]} + 20'd1;
+        iringfol = s[0] && r_mode__icur[5];
+        ineed2   = !iringfol && ((iix2 < {1'b0, iwlen}) || r_conf__icur[7]);
+        ia1      = {1'b0, r_aux__icur, 11'b0} + {1'b0, pha__icur[26:8]};
+        ia2      = {1'b0, r_aux__icur, 11'b0} +
                    ((iix2 < {1'b0, iwlen}) ? iix2 : (iix2 - {1'b0, iwlen}));
     end
     logic ilive;
@@ -559,15 +651,15 @@ module la32_chip (
     logic [8:0]  sy_d9;
     logic [31:0] sy_decay, sy_win;
     always_comb begin
-        sy_isq   = segp[cur][17:9];
-        sy_ib    = resp[cur][17:9];
+        sy_isq   = segp__cur[17:9];
+        sy_ib    = resp__cur[17:9];
         sy_a     = (seg[cur] == 3'd0 || seg[cur] == 3'd3) ? LSIN[sy_isq] :
                    (seg[cur] == 3'd2 || seg[cur] == 3'd5) ? LSIN[~sy_isq] : 13'd0;
         sy_vsq   = {3'b0, sy_a, 2'b00} + {1'b0, aw10_r}
                  + (cwlo_r ? 18'(cwsub_r) : 18'd0);
         sy_b     = (rq[cur] == 2'd1 || rq[cur] == 2'd3) ? LSIN[~sy_ib] : LSIN[sy_ib];
-        sy_d9    = {1'b0, rds[cur]} + ((seg[cur] < 3'd3) ? 9'd0 : 9'd1);
-        sy_decay = (32'(resp[cur] >> 4) * 32'(sy_d9)) >> 8;
+        sy_d9    = {1'b0, rds__cur} + ((seg[cur] < 3'd3) ? 9'd0 : 9'd1);
+        sy_decay = (32'(resp__cur >> 4) * 32'(sy_d9)) >> 8;
         sy_win   = (seg[cur] == 3'd0 || seg[cur] == 3'd3) ? 32'({LSIN[sy_isq], 2'b00}) :
                    (seg[cur] == 3'd2 || seg[cur] == 3'd5) ? 32'({LSIN[~sy_isq], 3'b000}) :
                    32'd0;
@@ -575,7 +667,7 @@ module la32_chip (
 
     // ---- the sawtooth cosine, from the raw phase (math-wg.md §9) -------------
     logic [20:0] sy_z;
-    always_comb sy_z = {1'b0, pha[cur][19:0]} + 21'(QL1);
+    always_comb sy_z = {1'b0, pha__cur[19:0]} + 21'(QL1);
 
     // ---- the segment ladder as parallel boundary compares --------------------
     // b0 = QL, b1 = QL+HPL, b2 = 2QL+HPL, b3 = 3QL+HPL, b4 = TOT-QL.  Equivalent
@@ -602,10 +694,10 @@ module la32_chip (
     always_comb begin
         pr_lead    = {cur[4:1], 1'b0};
         pr_fol     = {cur[4:1], 1'b1};
-        pr_ring    = r_mode[pr_fol][5];
-        pr_leadmix = !r_mode[pr_lead][5];
-        pr_x       = ps[pr_lead];
-        pr_y       = live[pr_fol] ? (pcm[pr_fol] ? fol_first[pr_fol] : ps[pr_fol]) : 16'sd0;
+        pr_ring    = r_mode__pr_fol[5];
+        pr_leadmix = !r_mode__pr_lead[5];
+        pr_x       = ps__pr_lead;
+        pr_y       = live[pr_fol] ? (pcm[pr_fol] ? fol_first__pr_fol : ps__pr_fol) : 16'sd0;
         pr_prod    = 28'(fw14(pr_x)) * 28'(fw14(pr_y));
         pr_ring_p  = 16'(pr_prod >>> 13);
         pr_contrib = pr_leadmix ? 16'(pr_x + pr_ring_p) : pr_ring_p;
@@ -620,13 +712,13 @@ module la32_chip (
     always_comb begin
         mx_s   = (state == ST_PR2) ? t_sa : t_sb;
         mx_v   = (state == ST_PR2) ? t_va : t_vb;
-        mx_cl  = mx_s[2] ? -15'(PANMAG2[r_mode[mx_s][2:0]])
-                         :  15'(PANMAG2[r_mode[mx_s][2:0]]);
-        mx_cr  = mx_s[2] ? -15'(PANMAG2[3'd7 - r_mode[mx_s][2:0]])
-                         :  15'(PANMAG2[3'd7 - r_mode[mx_s][2:0]]);
+        mx_cl  = mx_s[2] ? -15'(PANMAG2[r_mode__mx_s[2:0]])
+                         :  15'(PANMAG2[r_mode__mx_s[2:0]]);
+        mx_cr  = mx_s[2] ? -15'(PANMAG2[3'd7 - r_mode__mx_s[2:0]])
+                         :  15'(PANMAG2[3'd7 - r_mode__mx_s[2:0]]);
         mx_pl  = 31'(mx_v) * 31'(mx_cl);
         mx_pr  = 31'(mx_v) * 31'(mx_cr);
-        mx_dry = r_mode[mx_s][3];      // NOREV set: the contribution is dry
+        mx_dry = r_mode__mx_s[3];      // NOREV set: the contribution is dry
     end
 
     // =========================================================================
@@ -634,23 +726,49 @@ module la32_chip (
     // =========================================================================
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            r_mode_pw <= 1'b0; r_mode_wt <= 1'b0; r_mode_wr <= 1'b0;
+            r_conf_pw <= 1'b0; r_conf_wt <= 1'b0; r_conf_wr <= 1'b0;
+            r_shape_pw <= 1'b0; r_shape_wt <= 1'b0; r_shape_wr <= 1'b0;
+            r_aux_pw <= 1'b0; r_aux_wt <= 1'b0; r_aux_wr <= 1'b0;
+            r_pitl_pw <= 1'b0; r_pitl_wt <= 1'b0; r_pitl_wr <= 1'b0;
+            r_pith_pw <= 1'b0; r_pith_wt <= 1'b0; r_pith_wr <= 1'b0;
+            hold0_pw <= 1'b0; hold0_wt <= 1'b0; hold0_wr <= 1'b0;
+            hold2_pw <= 1'b0; hold2_wt <= 1'b0; hold2_wr <= 1'b0;
+            hold3_pw <= 1'b0; hold3_wt <= 1'b0; hold3_wr <= 1'b0;
+            hold4_pw <= 1'b0; hold4_wt <= 1'b0; hold4_wr <= 1'b0;
+            pha_pw <= 1'b0; pha_wt <= 1'b0; pha_wr <= 1'b0;
+            segp_pw <= 1'b0; segp_wt <= 1'b0; segp_wr <= 1'b0;
+            resp_pw <= 1'b0; resp_wt <= 1'b0; resp_wr <= 1'b0;
+            rc0_pw <= 1'b0; rc0_wt <= 1'b0; rc0_wr <= 1'b0;
+            rt0_pw <= 1'b0; rt0_wt <= 1'b0; rt0_wr <= 1'b0;
+            ri0_pw <= 1'b0; ri0_wt <= 1'b0; ri0_wr <= 1'b0;
+            rc1_pw <= 1'b0; rc1_wt <= 1'b0; rc1_wr <= 1'b0;
+            rt1_pw <= 1'b0; rt1_wt <= 1'b0; rt1_wr <= 1'b0;
+            ri1_pw <= 1'b0; ri1_wt <= 1'b0; ri1_wr <= 1'b0;
+            st_amp_pw <= 1'b0; st_amp_wt <= 1'b0; st_amp_wr <= 1'b0;
+            st_cut_pw <= 1'b0; st_cut_wt <= 1'b0; st_cut_wr <= 1'b0;
+            st_end_pw <= 1'b0; st_end_wt <= 1'b0; st_end_wr <= 1'b0;
+            ps_pw <= 1'b0; ps_wt <= 1'b0; ps_wr <= 1'b0;
+            rao_pw <= 1'b0; rao_wt <= 1'b0; rao_wr <= 1'b0;
+            rds_pw <= 1'b0; rds_wt <= 1'b0; rds_wr <= 1'b0;
+            fol_first_pw <= 1'b0; fol_first_wt <= 1'b0; fol_first_wr <= 1'b0;
             for (int s = 0; s < 32; s++) begin
-                r_mode[s] <= 8'h00; r_conf[s] <= 8'h00;
-                r_shape[s] <= 8'h00; r_aux[s] <= 8'h00;
-                r_pitl[s] <= 8'hFF; r_pith[s] <= 8'hFF;
-                hold0[s] <= 8'h00; hold2[s] <= 8'h00;
-                hold3[s] <= 8'h00; hold4[s] <= 8'h00;
+                
+                
+                
+                
+                
                 live[s] <= 1'b0; pcm[s] <= 1'b0;
-                pha[s] <= 27'd0; seg[s] <= 3'd0; segp[s] <= 27'd0;
-                resp[s] <= 27'd0; rq[s] <= 2'd0; bf[s] <= 7'd0;
+                seg[s] <= 3'd0; 
+                rq[s] <= 2'd0; bf[s] <= 7'd0;
                 m1[s] <= 16'd0; m2[s] <= 16'd0; sg1[s] <= 1'b0; sg2[s] <= 1'b0;
-                ps[s] <= 16'sd0; rao[s] <= 16'd0; rds[s] <= 8'd0;
+                
                 tap_en[s] <= 1'b0; saw_en[s] <= 1'b0;
-                rc0[s] <= 26'd0; rt0[s] <= 26'd0; ri0[s] <= 19'd0;
+                
                 rdn0[s] <= 1'b0; rcd0[s] <= 3'd0; rif0[s] <= 1'b0;
-                rc1[s] <= 26'd0; rt1[s] <= 26'd0; ri1[s] <= 19'd0;
+                
                 rdn1[s] <= 1'b0; rcd1[s] <= 3'd0; rif1[s] <= 1'b0;
-                st_amp[s] <= 32'd0; st_cut[s] <= 32'd0; st_end[s] <= 32'd0;
+                
             end
             p_amp <= 32'd0; p_cut <= 32'd0; p_end <= 32'd0;
             for (int i = 0; i < 24; i++) grp[i] <= 8'h00;
@@ -660,12 +778,11 @@ module la32_chip (
             o_dry_l <= 16'sd0; o_dry_r <= 16'sd0; o_snd_l <= 16'sd0; o_snd_r <= 16'sd0;
             o_rvi_l <= 16'sd0; o_rvi_r <= 16'sd0; o_ret_l <= 16'sd0; o_ret_r <= 16'sd0;
             state <= ST_IDLE; cur <= 5'd0; pass <= 2'd0;
-            busy <= 1'b0; s_valid <= 1'b0;
+            busy_r <= 1'b0; s_valid <= 1'b0;
             wm_req <= 1'b0; wm_addr <= 19'd0;
             word1 <= 16'd0; word2 <= 16'd0; got2 <= 1'b0;
             ist <= IS_IDLE; icur <= 6'd0; f_wr <= 5'd0; f_rd <= 5'd0;
             for (int i = 0; i < FD; i++) fifo[i] <= 16'd0;
-            for (int i = 0; i < 32; i++) fol_first[i] <= 16'sd0;
             hd_v <= 1'b0; hd_s <= 5'd0; hd_c <= 2'd0; hd_t <= 32'd0;
             sw_busy <= 1'b0; dirty <= 1'b0; sw_i <= 6'd0;
             bst_v <= 1'b0; bst_s <= 5'd0; bst_c <= 2'd0; bst_t <= 32'd0;
@@ -683,6 +800,32 @@ module la32_chip (
             t_va <= 16'sd0; t_vb <= 16'sd0;
         end else begin
             s_valid <= 1'b0;
+            r_mode_pw <= 1'b0; r_mode_wt <= 1'b0; r_mode_wr <= 1'b0;
+            r_conf_pw <= 1'b0; r_conf_wt <= 1'b0; r_conf_wr <= 1'b0;
+            r_shape_pw <= 1'b0; r_shape_wt <= 1'b0; r_shape_wr <= 1'b0;
+            r_aux_pw <= 1'b0; r_aux_wt <= 1'b0; r_aux_wr <= 1'b0;
+            r_pitl_pw <= 1'b0; r_pitl_wt <= 1'b0; r_pitl_wr <= 1'b0;
+            r_pith_pw <= 1'b0; r_pith_wt <= 1'b0; r_pith_wr <= 1'b0;
+            hold0_pw <= 1'b0; hold0_wt <= 1'b0; hold0_wr <= 1'b0;
+            hold2_pw <= 1'b0; hold2_wt <= 1'b0; hold2_wr <= 1'b0;
+            hold3_pw <= 1'b0; hold3_wt <= 1'b0; hold3_wr <= 1'b0;
+            hold4_pw <= 1'b0; hold4_wt <= 1'b0; hold4_wr <= 1'b0;
+            pha_pw <= 1'b0; pha_wt <= 1'b0; pha_wr <= 1'b0;
+            segp_pw <= 1'b0; segp_wt <= 1'b0; segp_wr <= 1'b0;
+            resp_pw <= 1'b0; resp_wt <= 1'b0; resp_wr <= 1'b0;
+            rc0_pw <= 1'b0; rc0_wt <= 1'b0; rc0_wr <= 1'b0;
+            rt0_pw <= 1'b0; rt0_wt <= 1'b0; rt0_wr <= 1'b0;
+            ri0_pw <= 1'b0; ri0_wt <= 1'b0; ri0_wr <= 1'b0;
+            rc1_pw <= 1'b0; rc1_wt <= 1'b0; rc1_wr <= 1'b0;
+            rt1_pw <= 1'b0; rt1_wt <= 1'b0; rt1_wr <= 1'b0;
+            ri1_pw <= 1'b0; ri1_wt <= 1'b0; ri1_wr <= 1'b0;
+            st_amp_pw <= 1'b0; st_amp_wt <= 1'b0; st_amp_wr <= 1'b0;
+            st_cut_pw <= 1'b0; st_cut_wt <= 1'b0; st_cut_wr <= 1'b0;
+            st_end_pw <= 1'b0; st_end_wt <= 1'b0; st_end_wr <= 1'b0;
+            ps_pw <= 1'b0; ps_wt <= 1'b0; ps_wr <= 1'b0;
+            rao_pw <= 1'b0; rao_wt <= 1'b0; rao_wr <= 1'b0;
+            rds_pw <= 1'b0; rds_wt <= 1'b0; rds_wr <= 1'b0;
+            fol_first_pw <= 1'b0; fol_first_wt <= 1'b0; fol_first_wr <= 1'b0;
 
             // -----------------------------------------------------------------
             // the delivery sweep.  It runs only when something has been REMOVED
@@ -708,7 +851,7 @@ module la32_chip (
             // the host register port
             // -----------------------------------------------------------------
             case (rp)
-                RP_IDLE: if (r_req) rp <= RP_APPLY;
+                RP_IDLE: if (r_req && !ini_on) rp <= RP_APPLY;
 
                 // The access does nothing until the head is settled, so the
                 // byte captured here is the true current head however the
@@ -741,12 +884,12 @@ module la32_chip (
                     end else begin
                         case (wbank)
                             3'd0: begin
-                                if (!wlane) hold0[wslot] <= r_wdata;
+                                if (!wlane) begin hold0_pw <= 1'b1; hold0_pa <= wslot; hold0_pd <= r_wdata; hold0_wr <= 1'b1; end
                                 else begin
                                     // ramp command, port 0 (math-ramp.md §3)
-                                    ri0[wslot]  <= fri(hold0[wslot]);
-                                    rdn0[wslot] <= hold0[wslot][7];
-                                    rt0[wslot]  <= {r_wdata, 18'b0};
+                                    begin ri0_pw <= 1'b1; ri0_pa <= wslot; ri0_pd <= fri(hold0__wslot); ri0_wr <= 1'b1; end
+                                    rdn0[wslot] <= hold0__wslot[7];
+                                    begin rt0_pw <= 1'b1; rt0_pa <= wslot; rt0_pd <= {r_wdata, 18'b0}; rt0_wr <= 1'b1; end
                                     rcd0[wslot] <= 3'd0;
                                     rif0[wslot] <= 1'b0;
                                     if (pcm[wslot]) p_amp[wslot] <= 1'b0;
@@ -754,27 +897,27 @@ module la32_chip (
                                 end
                             end
                             3'd1: begin
-                                if (!wlane) r_shape[wslot] <= r_wdata;
-                                else        r_aux[wslot]   <= r_wdata;
+                                if (!wlane) begin r_shape_pw <= 1'b1; r_shape_pa <= wslot; r_shape_pd <= r_wdata; r_shape_wr <= 1'b1; end
+                                else        begin r_aux_pw <= 1'b1; r_aux_pa <= wslot; r_aux_pd <= r_wdata; r_aux_wr <= 1'b1; end
                             end
                             3'd2: begin
-                                if (!wlane) hold2[wslot] <= r_wdata;
+                                if (!wlane) begin hold2_pw <= 1'b1; hold2_pa <= wslot; hold2_pd <= r_wdata; hold2_wr <= 1'b1; end
                                 else begin
-                                    ri1[wslot]  <= fri(hold2[wslot]);
-                                    rdn1[wslot] <= hold2[wslot][7];
-                                    rt1[wslot]  <= {r_wdata, 18'b0};
+                                    begin ri1_pw <= 1'b1; ri1_pa <= wslot; ri1_pd <= fri(hold2__wslot); ri1_wr <= 1'b1; end
+                                    rdn1[wslot] <= hold2__wslot[7];
+                                    begin rt1_pw <= 1'b1; rt1_pa <= wslot; rt1_pd <= {r_wdata, 18'b0}; rt1_wr <= 1'b1; end
                                     rcd1[wslot] <= 3'd0;
                                     rif1[wslot] <= 1'b0;
                                     if (!pcm[wslot]) p_amp[wslot] <= 1'b0;
                                 end
                             end
                             3'd3: begin
-                                if (!wlane) hold3[wslot] <= r_wdata;
+                                if (!wlane) begin hold3_pw <= 1'b1; hold3_pa <= wslot; hold3_pd <= r_wdata; hold3_wr <= 1'b1; end
                                 else begin
                                     // pitch commit: the activation control
                                     // (regport.md §5.7)
-                                    r_pitl[wslot] <= hold3[wslot];
-                                    r_pith[wslot] <= r_wdata;
+                                    begin r_pitl_pw <= 1'b1; r_pitl_pa <= wslot; r_pitl_pd <= hold3__wslot; r_pitl_wr <= 1'b1; end
+                                    begin r_pith_pw <= 1'b1; r_pith_pa <= wslot; r_pith_pd <= r_wdata; r_pith_wr <= 1'b1; end
                                     // regport.md §5.7.2 rev 2026-08-29c (Q59):
                                     // every F-family value is terminal.  On a
                                     // LIVE slot it parks — liveness falls and
@@ -794,29 +937,29 @@ module la32_chip (
                                         end
                                     end else if (!live[wslot]) begin
                                         live[wslot]  <= 1'b1;
-                                        pcm[wslot]   <= r_mode[wslot][7];
+                                        pcm[wslot]   <= r_mode__wslot[7];
                                         p_amp[wslot] <= 1'b0;
                                         p_cut[wslot] <= 1'b0;
                                         p_end[wslot] <= 1'b0;
-                                        rc0[wslot] <= 26'd0; rcd0[wslot] <= 3'd0;
+                                        begin rc0_pw <= 1'b1; rc0_pa <= wslot; rc0_pd <= 26'd0; rc0_wr <= 1'b1; end rcd0[wslot] <= 3'd0;
                                         rif0[wslot] <= 1'b0;
-                                        rc1[wslot] <= 26'd0; rcd1[wslot] <= 3'd0;
+                                        begin rc1_pw <= 1'b1; rc1_pa <= wslot; rc1_pd <= 26'd0; rc1_wr <= 1'b1; end rcd1[wslot] <= 3'd0;
                                         rif1[wslot] <= 1'b0;
-                                        pha[wslot] <= 27'd0;
-                                        if (!r_mode[wslot][7]) begin
-                                            seg[wslot] <= 3'd0; segp[wslot] <= 27'd0;
-                                            resp[wslot] <= 27'd0; rq[wslot] <= 2'd0;
-                                            rao[wslot] <= {(6'd32 - {1'b0, r_conf[wslot][4:0]}), 10'b0};
-                                            rds[wslot] <= {RDEC[r_conf[wslot][4:2]][5:0], 2'b00};
+                                        begin pha_pw <= 1'b1; pha_pa <= wslot; pha_pd <= 27'd0; pha_wr <= 1'b1; end
+                                        if (!r_mode__wslot[7]) begin
+                                            seg[wslot] <= 3'd0; begin segp_pw <= 1'b1; segp_pa <= wslot; segp_pd <= 27'd0; segp_wr <= 1'b1; end
+                                            begin resp_pw <= 1'b1; resp_pa <= wslot; resp_pd <= 27'd0; resp_wr <= 1'b1; end rq[wslot] <= 2'd0;
+                                            begin rao_pw <= 1'b1; rao_pa <= wslot; rao_pd <= {(6'd32 - {1'b0, r_conf__wslot[4:0]}), 10'b0}; rao_wr <= 1'b1; end
+                                            begin rds_pw <= 1'b1; rds_pa <= wslot; rds_pd <= {RDEC[r_conf__wslot[4:2]][5:0], 2'b00}; rds_wr <= 1'b1; end
                                         end
                                     end
                                 end
                             end
                             3'd4: begin
-                                if (!wlane) hold4[wslot] <= r_wdata;
+                                if (!wlane) begin hold4_pw <= 1'b1; hold4_pa <= wslot; hold4_pd <= r_wdata; hold4_wr <= 1'b1; end
                                 else begin
-                                    r_mode[wslot] <= hold4[wslot];
-                                    r_conf[wslot] <= r_wdata;
+                                    begin r_mode_pw <= 1'b1; r_mode_pa <= wslot; r_mode_pd <= hold4__wslot; r_mode_wr <= 1'b1; end
+                                    begin r_conf_pw <= 1'b1; r_conf_pa <= wslot; r_conf_pd <= r_wdata; r_conf_wr <= 1'b1; end
                                 end
                             end
                             3'd5: begin
@@ -895,8 +1038,8 @@ module la32_chip (
             // -----------------------------------------------------------------
             case (state)
                 ST_IDLE: begin
-                    if (tick && !busy) begin
-                        busy    <= 1'b1;
+                    if (tick && !busy_r && !ini_on) begin
+                        busy_r  <= 1'b1;
                         tick_no <= tick_no + 32'd1;
                         acc_dl  <= 16'sd0; acc_dr <= 16'sd0;
                         acc_sl  <= 16'sd0; acc_sr <= 16'sd0;
@@ -920,10 +1063,10 @@ module la32_chip (
                     take   = live[cur] && ((pass == 2'd0) ? !pcm[cur] : pcm[cur]);
                     if (take) begin
                         // an idle slot's ramps do not advance (port-contract §6.3)
-                        rc0[cur] <= n_rc0; rcd0[cur] <= n_rcd0;
-                        rc1[cur] <= n_rc1; rcd1[cur] <= n_rcd1;
-                        if (rz_amp) begin p_amp[cur] <= 1'b1; st_amp[cur] <= tick_no; end
-                        if (rz_cut) begin p_cut[cur] <= 1'b1; st_cut[cur] <= tick_no; end
+                        begin rc0_pw <= 1'b1; rc0_pa <= cur; rc0_pd <= n_rc0; rc0_wt <= 1'b1; end rcd0[cur] <= n_rcd0;
+                        begin rc1_pw <= 1'b1; rc1_pa <= cur; rc1_pd <= n_rc1; rc1_wt <= 1'b1; end rcd1[cur] <= n_rcd1;
+                        if (rz_amp) begin p_amp[cur] <= 1'b1; begin st_amp_pw <= 1'b1; st_amp_pa <= cur; st_amp_pd <= tick_no; st_amp_wt <= 1'b1; end end
+                        if (rz_cut) begin p_cut[cur] <= 1'b1; begin st_cut_pw <= 1'b1; st_cut_pa <= cur; st_cut_pd <= tick_no; st_cut_wt <= 1'b1; end end
                         // Keep the delivery head exact without sweeping: the new
                         // argmin is min(old head, this raise), which is one
                         // comparison.  Amplitude precedes cutoff when a slot
@@ -951,9 +1094,9 @@ module la32_chip (
                 ST_AW1: begin
                     logic [26:0] awf;
                     logic [27:0] cwi;
-                    awf    = AWK - {1'b0, (pcm[cur] ? rc0[cur] : rc1[cur])};
+                    awf    = AWK - {1'b0, (pcm[cur] ? rc0__cur : rc1__cur)};
                     aw10_r <= awf[26:10];
-                    cwi    = {2'b0, r_aux[cur], 18'b0} + {2'b0, rc0[cur]};
+                    cwi    = {2'b0, r_aux__cur, 18'b0} + {2'b0, rc0__cur};
                     cw_r   <= pcm[cur] ? 27'd0 : ((cwi > {1'b0, CMAX}) ? CMAX : cwi[26:0]);
                     state  <= ST_AW2;
                 end
@@ -983,14 +1126,14 @@ module la32_chip (
                     t_m1  <= (sy_vsq < 18'd65536) ? sy_vsq[15:0] : 16'd65535;
                     t_s1  <= (seg[cur] >= 3'd3);
                     t_s2  <= (rq[cur] >= 2'd2);
-                    t_saw <= r_mode[cur][6];
+                    t_saw <= r_mode__cur[6];
                     // the resonance sum, split so neither half chains more than
                     // two adds; the halves recombine mod 2^32 in ST_SY2, which
                     // is what the unguarded -4096 trim of §8.4 needs
-                    t_vrea <= 32'({sy_b, 2'b00}) + 32'(aw10_r) + 32'(rao[cur]);
+                    t_vrea <= 32'({sy_b, 2'b00}) + 32'(aw10_r) + 32'(rao__cur);
                     t_vreb <= sy_decay + sy_win + cutterm_r - 32'd4096;
                     // geometry: the phase advance (§5)
-                    t_phan <= pha[cur][19:0] + fdph({r_pith[cur], r_pitl[cur]});
+                    t_phan <= pha__cur[19:0] + fdph({r_pith__cur, r_pitl__cur});
                     state  <= ST_SY2;
                 end
 
@@ -1005,7 +1148,7 @@ module la32_chip (
                     // geometry: the resonance length factor (§6.2) and the
                     // pulse-width offset (§6.3)
                     t_rlf  <= 20'(falog12(~cx_r[11:0])) << cx_r[14:12];
-                    wx      = (r_shape[cur] > 8'd128) ? {(r_shape[cur] - 8'd128), 6'b0} : 14'd0;
+                    wx      = (r_shape__cur > 8'd128) ? {(r_shape__cur - 8'd128), 6'b0} : 14'd0;
                     t_cxw  <= cx_r - 15'(wx);
                     t_wxlt <= ({1'b0, wx} < cx_r);
                     state  <= ST_SY3;
@@ -1045,21 +1188,21 @@ module la32_chip (
                     // the per-partial output contract (§13)
                     m1[cur]  <= t_m1;  m2[cur] <= t_m2;
                     sg1[cur] <= t_s1;  sg2[cur] <= t_s2;
-                    ps[cur]  <= t_la + t_lb;
+                    begin ps_pw <= 1'b1; ps_pa <= cur; ps_pd <= t_la + t_lb; ps_wt <= 1'b1; end
                     saw_en[cur] <= t_saw;
                     // the ring-follow condition disables the second-tap latch
                     // in synth mode too (pinned by session.poly)
-                    if (cur[0] && r_mode[cur][5]) tap_en[cur] <= 1'b0;
+                    if (cur[0] && r_mode__cur[5]) tap_en[cur] <= 1'b0;
                     // geometry: the segment product (§6.5)
                     t_p      <= 28'(t_phan[19:8]) * 28'(t_rlf[19:4]);
-                    pha[cur] <= {7'b0, t_phan};
+                    begin pha_pw <= 1'b1; pha_pa <= cur; pha_pd <= {7'b0, t_phan}; pha_wt <= 1'b1; end
                     state    <= ST_SY6;
                 end
 
                 ST_SY6: begin
                     seg[cur]  <= ge_seg;
-                    segp[cur] <= ge_segp[26:0];
-                    resp[cur] <= ge_resp[26:0];
+                    begin segp_pw <= 1'b1; segp_pa <= cur; segp_pd <= ge_segp[26:0]; segp_wt <= 1'b1; end
+                    begin resp_pw <= 1'b1; resp_pa <= cur; resp_pd <= ge_resp[26:0]; resp_wt <= 1'b1; end
                     rq[cur]   <= 2'((ge_resp >> 18) + ((ge_seg > 3'd2) ? 28'd2 : 28'd0));
                     cur <= adv_cur; pass <= adv_pass; state <= adv_state;
                 end
@@ -1096,14 +1239,14 @@ module la32_chip (
                     v1   = {(17'd32787 - {2'b00, word2[14:0]}), 1'b0} + {1'b0, aw10_r};
                     t_m2 <= got2 ? ((v1 < 18'd65536) ? v1[15:0] : 16'd65535) : 16'd65535;
                     t_s2 <= got2 ? word2[15] : 1'b0;
-                    t_bf <= pha[cur][7:1];
+                    t_bf <= pha__cur[7:1];
                     state <= ST_PC2;
                 end
 
                 ST_PC2: begin
                     t_la  <= flin(t_m1, t_s1);
                     t_lb  <= flin(t_m2, t_s2);
-                    t_phn <= {1'b0, pha[cur]} + {9'b0, fstep({r_pith[cur], r_pitl[cur]})};
+                    t_phn <= {1'b0, pha__cur} + {9'b0, fstep({r_pith__cur, r_pitl__cur})};
                     state <= ST_PC3;
                 end
 
@@ -1120,7 +1263,7 @@ module la32_chip (
                     t_dies <= 1'b0;
                     t_phw  <= t_phn[26:0];
                     if (t_phn >= wlen8) begin
-                        if (r_conf[cur][7]) t_phw <= 27'(t_phn - wlen8);
+                        if (r_conf__cur[7]) t_phw <= 27'(t_phn - wlen8);
                         else                t_dies <= 1'b1;
                     end
                     state <= ST_PC4;
@@ -1130,16 +1273,16 @@ module la32_chip (
                     m1[cur]  <= t_m1;  m2[cur] <= t_m2;
                     sg1[cur] <= t_s1;  sg2[cur] <= t_s2;
                     bf[cur]  <= t_bf;
-                    pha[cur] <= t_phw;
-                    ps[cur]  <= t_psv;
+                    begin pha_pw <= 1'b1; pha_pa <= cur; pha_pd <= t_phw; pha_wt <= 1'b1; end
+                    begin ps_pw <= 1'b1; ps_pa <= cur; ps_pd <= t_psv; ps_wt <= 1'b1; end
                     tap_en[cur] <= !pcm_ringfol;
-                    fol_first[cur] <= t_la;
+                    begin fol_first_pw <= 1'b1; fol_first_pa <= cur; fol_first_pd <= t_la; fol_first_wt <= 1'b1; end
                     if (t_dies) begin
                         // §10.4: the slot goes inactive on this same tick and
                         // its slot-end event is raised once (regport.md §6.3)
                         live[cur] <= 1'b0;
                         if (!p_end[cur]) begin
-                            p_end[cur] <= 1'b1; st_end[cur] <= tick_no;
+                            p_end[cur] <= 1'b1; begin st_end_pw <= 1'b1; st_end_pa <= cur; st_end_pd <= tick_no; st_end_wt <= 1'b1; end
                             if (sw_busy) dirty <= 1'b1;
                             else if (!dirty && (!hd_v || (tick_no < hd_t) ||
                                      ((tick_no == hd_t) && ({cur, 2'd2} < {hd_s, hd_c})))) begin
@@ -1163,8 +1306,8 @@ module la32_chip (
                             t_va  <= pr_contrib;
                         end
                     end else begin
-                        if (live[pr_lead]) begin t_doa <= 1'b1; t_va <= ps[pr_lead]; end
-                        if (live[pr_fol])  begin t_dob <= 1'b1; t_vb <= ps[pr_fol];  end
+                        if (live[pr_lead]) begin t_doa <= 1'b1; t_va <= ps__pr_lead; end
+                        if (live[pr_fol])  begin t_dob <= 1'b1; t_vb <= ps__pr_fol;  end
                     end
                     state <= ST_PR2;
                 end
@@ -1224,7 +1367,7 @@ module la32_chip (
                         o_ret_r <= rvout_r;
                     end
                     s_valid <= 1'b1;
-                    busy    <= 1'b0;
+                    busy_r  <= 1'b0;
                     state   <= ST_IDLE;
                 end
 
@@ -1257,22 +1400,22 @@ module la32_chip (
             4'd0: begin
                 sl = dbg_idx[7:3];
                 case (dbg_idx[2:0])
-                    3'd0: dbg_rdata = r_mode[sl];
-                    3'd1: dbg_rdata = r_conf[sl];
-                    3'd2: dbg_rdata = r_shape[sl];
-                    3'd3: dbg_rdata = r_aux[sl];
-                    3'd4: dbg_rdata = r_pitl[sl];
-                    3'd5: dbg_rdata = r_pith[sl];
-                    3'd6: dbg_rdata = hold0[sl];
-                    3'd7: dbg_rdata = hold2[sl];
+                    3'd0: dbg_rdata = r_mode__sh[sl];
+                    3'd1: dbg_rdata = r_conf__sh[sl];
+                    3'd2: dbg_rdata = r_shape__sh[sl];
+                    3'd3: dbg_rdata = r_aux__sh[sl];
+                    3'd4: dbg_rdata = r_pitl__sh[sl];
+                    3'd5: dbg_rdata = r_pith__sh[sl];
+                    3'd6: dbg_rdata = hold0__sh[sl];
+                    3'd7: dbg_rdata = hold2__sh[sl];
                 endcase
             end
             4'd1: begin
                 if (dbg_idx < 8'd128) begin
                     sl = dbg_idx[6:2];
                     case (dbg_idx[1:0])
-                        2'd0: dbg_rdata = hold3[sl];
-                        2'd1: dbg_rdata = hold4[sl];
+                        2'd0: dbg_rdata = hold3__sh[sl];
+                        2'd1: dbg_rdata = hold4__sh[sl];
                         2'd2: dbg_rdata = fstatus(sl);
                         2'd3: dbg_rdata = {5'b0, seg[sl]};
                     endcase
@@ -1280,14 +1423,14 @@ module la32_chip (
             end
             4'd2: begin
                 sl = dbg_idx[7:3];
-                w32 = dbg_idx[2] ? {5'b0, segp[sl]} : {5'b0, pha[sl]};
+                w32 = dbg_idx[2] ? {5'b0, segp__sh[sl]} : {5'b0, pha__sh[sl]};
                 dbg_rdata = w32[8 * dbg_idx[1:0] +: 8];
             end
             4'd3: begin
                 sl = dbg_idx[7:3];
                 case (dbg_idx[2:0])
                     3'd0, 3'd1, 3'd2, 3'd3: begin
-                        w32 = {5'b0, resp[sl]};
+                        w32 = {5'b0, resp__sh[sl]};
                         dbg_rdata = w32[8 * dbg_idx[1:0] +: 8];
                     end
                     3'd4: dbg_rdata = {6'b0, rq[sl]};
@@ -1306,8 +1449,8 @@ module la32_chip (
                         3'd1: dbg_rdata = m1[sl][15:8];
                         3'd2: dbg_rdata = m2[sl][7:0];
                         3'd3: dbg_rdata = m2[sl][15:8];
-                        3'd4: dbg_rdata = live[sl] ? ps[sl][7:0]  : 8'h00;
-                        3'd5: dbg_rdata = live[sl] ? ps[sl][15:8] : 8'h00;
+                        3'd4: dbg_rdata = live[sl] ? ps__sh[sl][7:0]  : 8'h00;
+                        3'd5: dbg_rdata = live[sl] ? ps__sh[sl][15:8] : 8'h00;
                         default: dbg_rdata = 8'h00;
                     endcase
                 end
@@ -1316,41 +1459,41 @@ module la32_chip (
                 if (dbg_idx < 8'd128) begin
                     sl = dbg_idx[6:2];
                     case (dbg_idx[1:0])
-                        2'd0: dbg_rdata = rao[sl][7:0];
-                        2'd1: dbg_rdata = rao[sl][15:8];
-                        2'd2: dbg_rdata = rds[sl];
+                        2'd0: dbg_rdata = rao__sh[sl][7:0];
+                        2'd1: dbg_rdata = rao__sh[sl][15:8];
+                        2'd2: dbg_rdata = rds__sh[sl];
                         2'd3: dbg_rdata = 8'h00;
                     endcase
                 end
             end
             4'd6: begin
                 sl = dbg_idx[7:3];
-                w32 = dbg_idx[2] ? {6'b0, rt0[sl]} : {6'b0, rc0[sl]};
+                w32 = dbg_idx[2] ? {6'b0, rt0__sh[sl]} : {6'b0, rc0__sh[sl]};
                 dbg_rdata = w32[8 * dbg_idx[1:0] +: 8];
             end
             4'd7: begin
                 if (dbg_idx < 8'd128) begin
                     sl = dbg_idx[6:2];
                     case (dbg_idx[1:0])
-                        2'd0: dbg_rdata = ri0[sl][7:0];
-                        2'd1: dbg_rdata = ri0[sl][15:8];
-                        2'd2: dbg_rdata = {5'b0, ri0[sl][18:16]};
+                        2'd0: dbg_rdata = ri0__sh[sl][7:0];
+                        2'd1: dbg_rdata = ri0__sh[sl][15:8];
+                        2'd2: dbg_rdata = {5'b0, ri0__sh[sl][18:16]};
                         2'd3: dbg_rdata = {rif0[sl], 3'b000, rcd0[sl], rdn0[sl]};
                     endcase
                 end
             end
             4'd8: begin
                 sl = dbg_idx[7:3];
-                w32 = dbg_idx[2] ? {6'b0, rt1[sl]} : {6'b0, rc1[sl]};
+                w32 = dbg_idx[2] ? {6'b0, rt1__sh[sl]} : {6'b0, rc1__sh[sl]};
                 dbg_rdata = w32[8 * dbg_idx[1:0] +: 8];
             end
             4'd9: begin
                 if (dbg_idx < 8'd128) begin
                     sl = dbg_idx[6:2];
                     case (dbg_idx[1:0])
-                        2'd0: dbg_rdata = ri1[sl][7:0];
-                        2'd1: dbg_rdata = ri1[sl][15:8];
-                        2'd2: dbg_rdata = {5'b0, ri1[sl][18:16]};
+                        2'd0: dbg_rdata = ri1__sh[sl][7:0];
+                        2'd1: dbg_rdata = ri1__sh[sl][15:8];
+                        2'd2: dbg_rdata = {5'b0, ri1__sh[sl][18:16]};
                         2'd3: dbg_rdata = {rif1[sl], 3'b000, rcd1[sl], rdn1[sl]};
                     endcase
                 end
@@ -1379,6 +1522,217 @@ module la32_chip (
         endcase
 `endif
     end
+
+
+    // =========================================================================
+    // Slot state in LUT-RAM: one write port per array (the write in
+    // flight, or the reset's clear sweep), reads merged with the write in flight
+    // =========================================================================
+    assign busy = busy_r | ini_on;
+    always_ff @(posedge clk) begin
+        ini_rst_d <= rst_n;
+        if (!rst_n && ini_rst_d) ini_n <= 6'd0;
+        else if (ini_on)         ini_n <= ini_n + 6'd1;
+    end
+    always_ff @(posedge clk)
+        if (ini_on)        r_mode[ini_n[4:0]] <= 8'h00;
+        else if (r_mode_pw) r_mode[r_mode_pa] <= r_mode_pd;
+    always_comb r_mode__cur = (r_mode_pw && r_mode_pa == cur) ? r_mode_pd : r_mode[cur];
+    always_comb r_mode__icur = (r_mode_pw && r_mode_pa == icur[4:0]) ? r_mode_pd : r_mode[icur[4:0]];
+    always_comb r_mode__mx_s = (r_mode_pw && r_mode_pa == mx_s) ? r_mode_pd : r_mode[mx_s];
+    always_comb r_mode__pr_fol = (r_mode_pw && r_mode_pa == pr_fol) ? r_mode_pd : r_mode[pr_fol];
+    always_comb r_mode__pr_lead = (r_mode_pw && r_mode_pa == pr_lead) ? r_mode_pd : r_mode[pr_lead];
+    always_comb r_mode__wslot = (r_mode_pw && r_mode_pa == wslot) ? r_mode_pd : r_mode[wslot];
+    always_ff @(posedge clk)
+        if (ini_on)        r_conf[ini_n[4:0]] <= 8'h00;
+        else if (r_conf_pw) r_conf[r_conf_pa] <= r_conf_pd;
+    always_comb r_conf__cur = (r_conf_pw && r_conf_pa == cur) ? r_conf_pd : r_conf[cur];
+    always_comb r_conf__icur = (r_conf_pw && r_conf_pa == icur[4:0]) ? r_conf_pd : r_conf[icur[4:0]];
+    always_comb r_conf__wslot = (r_conf_pw && r_conf_pa == wslot) ? r_conf_pd : r_conf[wslot];
+    always_ff @(posedge clk)
+        if (ini_on)        r_shape[ini_n[4:0]] <= 8'h00;
+        else if (r_shape_pw) r_shape[r_shape_pa] <= r_shape_pd;
+    always_comb r_shape__cur = (r_shape_pw && r_shape_pa == cur) ? r_shape_pd : r_shape[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        r_aux[ini_n[4:0]] <= 8'h00;
+        else if (r_aux_pw) r_aux[r_aux_pa] <= r_aux_pd;
+    always_comb r_aux__cur = (r_aux_pw && r_aux_pa == cur) ? r_aux_pd : r_aux[cur];
+    always_comb r_aux__icur = (r_aux_pw && r_aux_pa == icur[4:0]) ? r_aux_pd : r_aux[icur[4:0]];
+    always_ff @(posedge clk)
+        if (ini_on)        r_pitl[ini_n[4:0]] <= 8'hFF;
+        else if (r_pitl_pw) r_pitl[r_pitl_pa] <= r_pitl_pd;
+    always_comb r_pitl__cur = (r_pitl_pw && r_pitl_pa == cur) ? r_pitl_pd : r_pitl[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        r_pith[ini_n[4:0]] <= 8'hFF;
+        else if (r_pith_pw) r_pith[r_pith_pa] <= r_pith_pd;
+    always_comb r_pith__cur = (r_pith_pw && r_pith_pa == cur) ? r_pith_pd : r_pith[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        hold0[ini_n[4:0]] <= 8'h00;
+        else if (hold0_pw) hold0[hold0_pa] <= hold0_pd;
+    always_comb hold0__wslot = (hold0_pw && hold0_pa == wslot) ? hold0_pd : hold0[wslot];
+    always_ff @(posedge clk)
+        if (ini_on)        hold2[ini_n[4:0]] <= 8'h00;
+        else if (hold2_pw) hold2[hold2_pa] <= hold2_pd;
+    always_comb hold2__wslot = (hold2_pw && hold2_pa == wslot) ? hold2_pd : hold2[wslot];
+    always_ff @(posedge clk)
+        if (ini_on)        hold3[ini_n[4:0]] <= 8'h00;
+        else if (hold3_pw) hold3[hold3_pa] <= hold3_pd;
+    always_comb hold3__wslot = (hold3_pw && hold3_pa == wslot) ? hold3_pd : hold3[wslot];
+    always_ff @(posedge clk)
+        if (ini_on)        hold4[ini_n[4:0]] <= 8'h00;
+        else if (hold4_pw) hold4[hold4_pa] <= hold4_pd;
+    always_comb hold4__wslot = (hold4_pw && hold4_pa == wslot) ? hold4_pd : hold4[wslot];
+    always_ff @(posedge clk)
+        if (ini_on)        pha[ini_n[4:0]] <= 27'd0;
+        else if (pha_pw) pha[pha_pa] <= pha_pd;
+    always_comb pha__cur = (pha_pw && pha_pa == cur) ? pha_pd : pha[cur];
+    always_comb pha__icur = (pha_pw && pha_pa == icur[4:0]) ? pha_pd : pha[icur[4:0]];
+    always_ff @(posedge clk)
+        if (ini_on)        segp[ini_n[4:0]] <= 27'd0;
+        else if (segp_pw) segp[segp_pa] <= segp_pd;
+    always_comb segp__cur = (segp_pw && segp_pa == cur) ? segp_pd : segp[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        resp[ini_n[4:0]] <= 27'd0;
+        else if (resp_pw) resp[resp_pa] <= resp_pd;
+    always_comb resp__cur = (resp_pw && resp_pa == cur) ? resp_pd : resp[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        rc0[ini_n[4:0]] <= 26'd0;
+        else if (rc0_pw) rc0[rc0_pa] <= rc0_pd;
+    always_comb rc0__cur = (rc0_pw && rc0_pa == cur) ? rc0_pd : rc0[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        rt0[ini_n[4:0]] <= 26'd0;
+        else if (rt0_pw) rt0[rt0_pa] <= rt0_pd;
+    always_comb rt0__cur = (rt0_pw && rt0_pa == cur) ? rt0_pd : rt0[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        ri0[ini_n[4:0]] <= 19'd0;
+        else if (ri0_pw) ri0[ri0_pa] <= ri0_pd;
+    always_comb ri0__cur = (ri0_pw && ri0_pa == cur) ? ri0_pd : ri0[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        rc1[ini_n[4:0]] <= 26'd0;
+        else if (rc1_pw) rc1[rc1_pa] <= rc1_pd;
+    always_comb rc1__cur = (rc1_pw && rc1_pa == cur) ? rc1_pd : rc1[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        rt1[ini_n[4:0]] <= 26'd0;
+        else if (rt1_pw) rt1[rt1_pa] <= rt1_pd;
+    always_comb rt1__cur = (rt1_pw && rt1_pa == cur) ? rt1_pd : rt1[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        ri1[ini_n[4:0]] <= 19'd0;
+        else if (ri1_pw) ri1[ri1_pa] <= ri1_pd;
+    always_comb ri1__cur = (ri1_pw && ri1_pa == cur) ? ri1_pd : ri1[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        st_amp[ini_n[4:0]] <= 32'd0;
+        else if (st_amp_pw) st_amp[st_amp_pa] <= st_amp_pd;
+    always_comb st_amp__sw_s = (st_amp_pw && st_amp_pa == sw_s) ? st_amp_pd : st_amp[sw_s];
+    always_ff @(posedge clk)
+        if (ini_on)        st_cut[ini_n[4:0]] <= 32'd0;
+        else if (st_cut_pw) st_cut[st_cut_pa] <= st_cut_pd;
+    always_comb st_cut__sw_s = (st_cut_pw && st_cut_pa == sw_s) ? st_cut_pd : st_cut[sw_s];
+    always_ff @(posedge clk)
+        if (ini_on)        st_end[ini_n[4:0]] <= 32'd0;
+        else if (st_end_pw) st_end[st_end_pa] <= st_end_pd;
+    always_comb st_end__sw_s = (st_end_pw && st_end_pa == sw_s) ? st_end_pd : st_end[sw_s];
+    always_ff @(posedge clk)
+        if (ini_on)        ps[ini_n[4:0]] <= 16'sd0;
+        else if (ps_pw) ps[ps_pa] <= ps_pd;
+    always_comb ps__pr_fol = (ps_pw && ps_pa == pr_fol) ? ps_pd : ps[pr_fol];
+    always_comb ps__pr_lead = (ps_pw && ps_pa == pr_lead) ? ps_pd : ps[pr_lead];
+    always_ff @(posedge clk)
+        if (ini_on)        rao[ini_n[4:0]] <= 16'd0;
+        else if (rao_pw) rao[rao_pa] <= rao_pd;
+    always_comb rao__cur = (rao_pw && rao_pa == cur) ? rao_pd : rao[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        rds[ini_n[4:0]] <= 8'd0;
+        else if (rds_pw) rds[rds_pa] <= rds_pd;
+    always_comb rds__cur = (rds_pw && rds_pa == cur) ? rds_pd : rds[cur];
+    always_ff @(posedge clk)
+        if (ini_on)        fol_first[ini_n[4:0]] <= 16'sd0;
+        else if (fol_first_pw) fol_first[fol_first_pa] <= fol_first_pd;
+    always_comb fol_first__pr_fol = (fol_first_pw && fol_first_pa == pr_fol) ? fol_first_pd : fol_first[pr_fol];
+`ifndef SYNTHESIS
+    // the state read-back's view: every slot, merged with the write in flight
+    logic [7:0] r_mode__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) r_mode__sh[k] = (r_mode_pw && r_mode_pa == 5'(k)) ? r_mode_pd : r_mode[k];
+    logic [7:0] r_conf__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) r_conf__sh[k] = (r_conf_pw && r_conf_pa == 5'(k)) ? r_conf_pd : r_conf[k];
+    logic [7:0] r_shape__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) r_shape__sh[k] = (r_shape_pw && r_shape_pa == 5'(k)) ? r_shape_pd : r_shape[k];
+    logic [7:0] r_aux__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) r_aux__sh[k] = (r_aux_pw && r_aux_pa == 5'(k)) ? r_aux_pd : r_aux[k];
+    logic [7:0] r_pitl__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) r_pitl__sh[k] = (r_pitl_pw && r_pitl_pa == 5'(k)) ? r_pitl_pd : r_pitl[k];
+    logic [7:0] r_pith__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) r_pith__sh[k] = (r_pith_pw && r_pith_pa == 5'(k)) ? r_pith_pd : r_pith[k];
+    logic [7:0] hold0__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) hold0__sh[k] = (hold0_pw && hold0_pa == 5'(k)) ? hold0_pd : hold0[k];
+    logic [7:0] hold2__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) hold2__sh[k] = (hold2_pw && hold2_pa == 5'(k)) ? hold2_pd : hold2[k];
+    logic [7:0] hold3__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) hold3__sh[k] = (hold3_pw && hold3_pa == 5'(k)) ? hold3_pd : hold3[k];
+    logic [7:0] hold4__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) hold4__sh[k] = (hold4_pw && hold4_pa == 5'(k)) ? hold4_pd : hold4[k];
+    logic [26:0] pha__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) pha__sh[k] = (pha_pw && pha_pa == 5'(k)) ? pha_pd : pha[k];
+    logic [26:0] segp__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) segp__sh[k] = (segp_pw && segp_pa == 5'(k)) ? segp_pd : segp[k];
+    logic [26:0] resp__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) resp__sh[k] = (resp_pw && resp_pa == 5'(k)) ? resp_pd : resp[k];
+    logic [25:0] rc0__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) rc0__sh[k] = (rc0_pw && rc0_pa == 5'(k)) ? rc0_pd : rc0[k];
+    logic [25:0] rt0__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) rt0__sh[k] = (rt0_pw && rt0_pa == 5'(k)) ? rt0_pd : rt0[k];
+    logic [18:0] ri0__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) ri0__sh[k] = (ri0_pw && ri0_pa == 5'(k)) ? ri0_pd : ri0[k];
+    logic [25:0] rc1__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) rc1__sh[k] = (rc1_pw && rc1_pa == 5'(k)) ? rc1_pd : rc1[k];
+    logic [25:0] rt1__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) rt1__sh[k] = (rt1_pw && rt1_pa == 5'(k)) ? rt1_pd : rt1[k];
+    logic [18:0] ri1__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) ri1__sh[k] = (ri1_pw && ri1_pa == 5'(k)) ? ri1_pd : ri1[k];
+    logic [31:0] st_amp__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) st_amp__sh[k] = (st_amp_pw && st_amp_pa == 5'(k)) ? st_amp_pd : st_amp[k];
+    logic [31:0] st_cut__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) st_cut__sh[k] = (st_cut_pw && st_cut_pa == 5'(k)) ? st_cut_pd : st_cut[k];
+    logic [31:0] st_end__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) st_end__sh[k] = (st_end_pw && st_end_pa == 5'(k)) ? st_end_pd : st_end[k];
+    logic signed [15:0] ps__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) ps__sh[k] = (ps_pw && ps_pa == 5'(k)) ? ps_pd : ps[k];
+    logic [15:0] rao__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) rao__sh[k] = (rao_pw && rao_pa == 5'(k)) ? rao_pd : rao[k];
+    logic [7:0] rds__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) rds__sh[k] = (rds_pw && rds_pa == 5'(k)) ? rds_pd : rds[k];
+    logic signed [15:0] fol_first__sh [0:31];
+    always_comb for (int k = 0; k < 32; k++) fol_first__sh[k] = (fol_first_pw && fol_first_pa == 5'(k)) ? fol_first_pd : fol_first[k];
+    // the one case the single write port cannot hold: the tick ([cur]) and the register
+    // port ([wslot]) writing one array in the same clock (mt32_la32 never writes a
+    // register inside a tick; tb_irqrace's mid-tick ramp writes touch arrays the tick
+    // only reads)
+    always @(posedge clk) if (r_mode_wt && r_mode_wr) $error("la32: r_mode written by the tick and the register port in one clock");
+    always @(posedge clk) if (r_conf_wt && r_conf_wr) $error("la32: r_conf written by the tick and the register port in one clock");
+    always @(posedge clk) if (r_shape_wt && r_shape_wr) $error("la32: r_shape written by the tick and the register port in one clock");
+    always @(posedge clk) if (r_aux_wt && r_aux_wr) $error("la32: r_aux written by the tick and the register port in one clock");
+    always @(posedge clk) if (r_pitl_wt && r_pitl_wr) $error("la32: r_pitl written by the tick and the register port in one clock");
+    always @(posedge clk) if (r_pith_wt && r_pith_wr) $error("la32: r_pith written by the tick and the register port in one clock");
+    always @(posedge clk) if (hold0_wt && hold0_wr) $error("la32: hold0 written by the tick and the register port in one clock");
+    always @(posedge clk) if (hold2_wt && hold2_wr) $error("la32: hold2 written by the tick and the register port in one clock");
+    always @(posedge clk) if (hold3_wt && hold3_wr) $error("la32: hold3 written by the tick and the register port in one clock");
+    always @(posedge clk) if (hold4_wt && hold4_wr) $error("la32: hold4 written by the tick and the register port in one clock");
+    always @(posedge clk) if (pha_wt && pha_wr) $error("la32: pha written by the tick and the register port in one clock");
+    always @(posedge clk) if (segp_wt && segp_wr) $error("la32: segp written by the tick and the register port in one clock");
+    always @(posedge clk) if (resp_wt && resp_wr) $error("la32: resp written by the tick and the register port in one clock");
+    always @(posedge clk) if (rc0_wt && rc0_wr) $error("la32: rc0 written by the tick and the register port in one clock");
+    always @(posedge clk) if (rt0_wt && rt0_wr) $error("la32: rt0 written by the tick and the register port in one clock");
+    always @(posedge clk) if (ri0_wt && ri0_wr) $error("la32: ri0 written by the tick and the register port in one clock");
+    always @(posedge clk) if (rc1_wt && rc1_wr) $error("la32: rc1 written by the tick and the register port in one clock");
+    always @(posedge clk) if (rt1_wt && rt1_wr) $error("la32: rt1 written by the tick and the register port in one clock");
+    always @(posedge clk) if (ri1_wt && ri1_wr) $error("la32: ri1 written by the tick and the register port in one clock");
+    always @(posedge clk) if (st_amp_wt && st_amp_wr) $error("la32: st_amp written by the tick and the register port in one clock");
+    always @(posedge clk) if (st_cut_wt && st_cut_wr) $error("la32: st_cut written by the tick and the register port in one clock");
+    always @(posedge clk) if (st_end_wt && st_end_wr) $error("la32: st_end written by the tick and the register port in one clock");
+    always @(posedge clk) if (ps_wt && ps_wr) $error("la32: ps written by the tick and the register port in one clock");
+    always @(posedge clk) if (rao_wt && rao_wr) $error("la32: rao written by the tick and the register port in one clock");
+    always @(posedge clk) if (rds_wt && rds_wr) $error("la32: rds written by the tick and the register port in one clock");
+    always @(posedge clk) if (fol_first_wt && fol_first_wr) $error("la32: fol_first written by the tick and the register port in one clock");
+`endif
 
 endmodule
 
